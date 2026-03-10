@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>念力投掷</title>
+<style>
+*{margin:0;padding:0}body{background:#0a0a0f;overflow:hidden;cursor:crosshair}canvas{display:block}
+#ui{position:fixed;top:15px;left:50%;transform:translateX(-50%);color:#aaa;font:13px monospace;text-align:center;pointer-events:none}
+#hint{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);color:#445;font:12px monospace;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div>念力能量</div>
+  <div style="width:160px;height:5px;background:#1a1a2e;border-radius:3px;margin:4px auto">
+    <div id="bar" style="width:100%;height:100%;background:#4fc3f7;border-radius:3px"></div>
+  </div>
+  <div id="kills" style="color:#f06292;margin-top:6px"></div>
+</div>
+<div id="hint">WASD移动 · 右键抓取 · 左键投掷</div>
+<canvas id="c"></canvas>
+<script>
+const c=document.getElementById('c'),ctx=c.getContext('2d');
+let W,H;function resize(){W=c.width=innerWidth;H=c.height=innerHeight}resize();onresize=resize;
+
+const lerp=(a,b,t)=>a+(b-a)*t, dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y), rand=(a,b)=>Math.random()*(b-a)+a;
+
+// 状态
+let shake=0, hitstop=0, kills=0, spawnT=0, grabCD=0;
+const keys={}, mouse={x:0,y:0};
+let rmbDown=false,lmbDown=false,lastR=false,lastL=false;
+onkeydown=e=>keys[e.key.toLowerCase()]=true;
+onkeyup=e=>keys[e.key.toLowerCase()]=false;
+onmousemove=e=>{mouse.x=e.clientX;mouse.y=e.clientY};
+oncontextmenu=e=>e.preventDefault();
+onmousedown=e=>{if(e.button===2)rmbDown=true;if(e.button===0)lmbDown=true};
+onmouseup=e=>{if(e.button===2)rmbDown=false;if(e.button===0)lmbDown=false};
+
+// 粒子
+const parts=[];
+function boom(x,y,col,n,spd,sz){
+  for(let i=0;i<n;i++){const a=rand(0,6.28),s=rand(spd*.3,spd);
+    parts.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,d:rand(.03,.06),sz:rand(sz*.5,sz),col});}
+}
+
+// 音效
+let actx;
+function snd(f,dur,type,vol){
+  if(!actx)actx=new(window.AudioContext||window.webkitAudioContext)();
+  const o=actx.createOscillator(),g=actx.createGain();
+  o.type=type||'square';o.frequency.setValueAtTime(f,actx.currentTime);
+  o.frequency.exponentialRampToValueAtTime(f*.3,actx.currentTime+dur);
+  g.gain.setValueAtTime(vol||.12,actx.currentTime);
+  g.gain.exponentialRampToValueAtTime(.001,actx.currentTime+dur);
+  o.connect(g).connect(actx.destination);o.start();o.stop(actx.currentTime+dur);
+}
+
+// 玩家
+const P={x:0,y:0,vx:0,vy:0,r:16,spd:5,energy:100,depleted:false,held:null};
+
+// 物体
+const objs=[];
+const COLS=['#ffd54f','#ffb74d','#dce775','#4dd0e1','#ba68c8'];
+function addObj(x,y){
+  const sz=rand(12,28);
+  objs.push({x:x||rand(60,W-60),y:y||rand(60,H-60),vx:0,vy:0,sz,
+    col:COLS[~~rand(0,5)],held:false,thrown:false,tt:0,dmg:~~(sz*1.5),glow:0,dead:false});
+}
+for(let i=0;i<20;i++)addObj();
+
+// 敌人
+const ens=[];
+function addEn(){
+  const e=~~rand(0,4);let x,y;
+  if(e===0){x=rand(0,W);y=-30}else if(e===1){x=W+30;y=rand(0,H)}
+  else if(e===2){x=rand(0,W);y=H+30}else{x=-30;y=rand(0,H)}
+  const hp=~~rand(30,70);
+  ens.push({x,y,vx:0,vy:0,r:rand(14,22),hp,mhp:hp,spd:rand(.5,1.4),flash:0});
+}
+for(let i=0;i<5;i++)addEn();
+
+// 找最近物体(偏好鼠标方向)
+function findObj(){
+  let best=null,bs=Infinity;
+  const dx=mouse.x-P.x,dy=mouse.y-P.y,dl=Math.hypot(dx,dy)||1;
+  objs.forEach(o=>{if(o.held||o.thrown||o.dead)return;
+    const d=dist(P,o);if(d>200)return;
+    const tx=o.x-P.x,ty=o.y-P.y,dot=(tx*dx+ty*dy)/(dl*(Math.hypot(tx,ty)||1));
+    const s=d*(1-dot*.5);if(s<bs){bs=s;best=o;}});
+  return best;
+}
+
+// 找投掷目标
+function findTarget(){
+  let best=null,bs=Infinity;
+  const dx=mouse.x-P.x,dy=mouse.y-P.y,dl=Math.hypot(dx,dy)||1;
+  ens.forEach(e=>{const d=dist(P,e);
+    const tx=e.x-P.x,ty=e.y-P.y,dot=(tx*dx+ty*dy)/(dl*(Math.hypot(tx,ty)||1));
+    const s=d*(1-dot*.7);if(dot>0&&s<bs){bs=s;best=e;}});
+  return best;
+}
+
+function wallB(o,r){
+  if(o.x-r<30){o.x=30+r;o.vx=Math.abs(o.vx)*.4}
+  if(o.x+r>W-30){o.x=W-30-r;o.vx=-Math.abs(o.vx)*.4}
+  if(o.y-r<30){o.y=30+r;o.vy=Math.abs(o.vy)*.4}
+  if(o.y+r>H-30){o.y=H-30-r;o.vy=-Math.abs(o.vy)*.4}
+}
+
+function update(){
+  if(hitstop>0){hitstop--;return}
+
+  // 玩家移动
+  let mx=0,my=0;
+  if(keys.w||keys.arrowup)my=-1;if(keys.s||keys.arrowdown)my=1;
+  if(keys.a||keys.arrowleft)mx=-1;if(keys.d||keys.arrowright)mx=1;
+  const ml=Math.hypot(mx,my)||1;
+  P.vx=lerp(P.vx,mx/ml*P.spd,.3);P.vy=lerp(P.vy,my/ml*P.spd,.3);
+  if(!mx&&!my){P.vx*=.85;P.vy*=.85}
+  P.x+=P.vx;P.y+=P.vy;wallB(P,P.r);
+  if(!P.x)P.x=W/2;if(!P.y)P.y=H/2;
+
+  // 耐力
+  if(P.depleted){P.energy+=.6;if(P.energy>=100){P.energy=100;P.depleted=false}}
+  else if(!P.held)P.energy=Math.min(100,P.energy+.4);
+
+  // 抓取
+  if(grabCD>0)grabCD--;
+  if(rmbDown&&!lastR&&!P.held&&!P.depleted&&P.energy>=25&&grabCD<=0){
+    const o=findObj();
+    if(o){o.held=true;P.held=o;P.energy-=25;if(P.energy<=0){P.energy=0;P.depleted=true}
+      grabCD=8;boom(o.x,o.y,'#4fc3f7',6,4,3);snd(800,.1,'sine',.1)}
+    else if(P.depleted)snd(150,.15,'square',.08);
+  }
+  lastR=rmbDown;
+
+  // 投掷
+  if(lmbDown&&!lastL&&P.held){
+    const o=P.held;o.held=false;P.held=null;o.thrown=true;o.tt=60;
+    const t=findTarget();const tx=t?t.x:mouse.x,ty=t?t.y:mouse.y;
+    const a=Math.atan2(ty-o.y,tx-o.x);
+    o.vx=Math.cos(a)*26;o.vy=Math.sin(a)*26;
+    boom(o.x,o.y,'#f06292',5,4,3);snd(300,.12,'sawtooth',.1);
+  }
+  lastL=lmbDown;
+
+  // 高亮
+  const near=(!P.held&&!P.depleted&&P.energy>=25)?findObj():null;
+  objs.forEach(o=>o.glow=lerp(o.glow,o===near?1:0,.15));
+
+  // 悬浮跟随
+  if(P.held){const o=P.held;const a=Math.atan2(mouse.y-P.y,mouse.x-P.x);
+    const tx=P.x+Math.cos(a)*45,ty=P.y+Math.sin(a)*45+Math.sin(Date.now()*.005)*4;
+    o.vx=(tx-o.x)*.25;o.vy=(ty-o.y)*.25;o.x+=o.vx;o.y+=o.vy;}
+  // 物体物理
+  objs.forEach(o=>{if(o.held||o.dead)return;
+    o.x+=o.vx;o.y+=o.vy;o.vx*=.95;o.vy*=.95;wallB(o,o.sz/2);
+    if(o.thrown){o.tt--;if(o.tt<=0)o.thrown=false}
+  });
+
+  // 碰撞检测
+  objs.forEach(o=>{if(!o.thrown)return;
+    ens.forEach(e=>{if(dist(o,e)<e.r+o.sz/2){
+      e.hp-=o.dmg;const a=Math.atan2(e.y-o.y,e.x-o.x);
+      e.vx+=Math.cos(a)*14;e.vy+=Math.sin(a)*14;e.flash=8;
+      hitstop=4;shake=10;
+      boom(o.x,o.y,'#fff',10,8,5);boom(o.x,o.y,o.col,6,5,4);
+      snd(120,.25,'square',.18);snd(80,.3,'sawtooth',.12);
+      o.thrown=false;o.dead=true;o.vx=0;o.vy=0;
+      setTimeout(()=>{o.x=rand(60,W-60);o.y=rand(60,H-60);o.dead=false},2000);
+    }});
+  });
+
+  // 敌人
+  ens.forEach(e=>{const a=Math.atan2(P.y-e.y,P.x-e.x);
+    e.vx+=Math.cos(a)*e.spd*.08;e.vy+=Math.sin(a)*e.spd*.08;
+    e.vx*=.92;e.vy*=.92;e.x+=e.vx;e.y+=e.vy;wallB(e,e.r);
+    if(e.flash>0)e.flash--;});
+
+  // 死亡
+  for(let i=ens.length-1;i>=0;i--){if(ens[i].hp<=0){
+    const e=ens[i];boom(e.x,e.y,'#ef5350',15,10,7);boom(e.x,e.y,'#fff',6,5,3);
+    snd(200,.35,'square',.18);shake=14;kills++;
+    addObj(e.x+rand(-15,15),e.y+rand(-15,15));ens.splice(i,1);}}
+
+  // 刷怪
+  spawnT++;if(spawnT>Math.max(60,160-kills*4)){addEn();spawnT=0}
+
+  // 粒子
+  for(let i=parts.length-1;i>=0;i--){const p=parts[i];
+    p.x+=p.vx;p.y+=p.vy;p.vx*=.94;p.vy*=.94;p.vy+=.12;p.life-=p.d;
+    if(p.life<=0)parts.splice(i,1);}
+
+  shake*=.85;if(shake<.5)shake=0;
+
+  // UI
+  const bar=document.getElementById('bar');
+  bar.style.width=P.energy+'%';
+  bar.style.background=P.depleted?'#f44336':'#4fc3f7';
+  document.getElementById('kills').textContent=kills?'击杀 '+kills:'';
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);ctx.save();
+  if(shake>0)ctx.translate(rand(-1,1)*shake,rand(-1,1)*shake);
+
+  // 格子背景
+  ctx.strokeStyle='#151522';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=50){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke()}
+  for(let y=0;y<H;y+=50){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}
+  ctx.strokeStyle='#222240';ctx.lineWidth=2;ctx.strokeRect(30,30,W-60,H-60);
+
+  // 物体
+  objs.forEach(o=>{if(o.dead)return;ctx.save();ctx.translate(o.x,o.y);
+    if(o.glow>.01){ctx.shadowColor='#4fc3f7';ctx.shadowBlur=15*o.glow;
+      ctx.strokeStyle=`rgba(79,195,247,${o.glow*.7})`;ctx.lineWidth=2;
+      ctx.strokeRect(-o.sz/2-2,-o.sz/2-2,o.sz+4,o.sz+4)}
+    if(o.held){ctx.shadowColor='#4fc3f7';ctx.shadowBlur=18}
+    if(o.thrown){ctx.shadowColor='#f06292';ctx.shadowBlur=14}
+    ctx.fillStyle=o.col;ctx.fillRect(-o.sz/2,-o.sz/2,o.sz,o.sz);ctx.restore()});
+
+  // 敌人
+  ens.forEach(e=>{ctx.save();ctx.translate(e.x,e.y);
+    ctx.fillStyle=e.flash>0?'#fff':'#ef5350';
+    if(e.flash>0){ctx.shadowColor='#fff';ctx.shadowBlur=20}
+    else{ctx.shadowColor='#ef5350';ctx.shadowBlur=8}
+    ctx.beginPath();for(let i=0;i<6;i++){const a=Math.PI/3*i-Math.PI/6;
+      const px=Math.cos(a)*e.r,py=Math.sin(a)*e.r;i?ctx.lineTo(px,py):ctx.moveTo(px,py)}
+    ctx.closePath();ctx.fill();ctx.shadowBlur=0;
+    // 血条
+    const bw=e.r*2;ctx.fillStyle='#1a1a2e';ctx.fillRect(-bw/2,-e.r-9,bw,3);
+    ctx.fillStyle='#ef5350';ctx.fillRect(-bw/2,-e.r-9,bw*(e.hp/e.mhp),3);
+    ctx.restore()});
+
+  // 玩家
+  ctx.save();ctx.translate(P.x,P.y);
+  const pa=Math.atan2(mouse.y-P.y,mouse.x-P.x);
+  ctx.shadowColor='#4fc3f7';ctx.shadowBlur=P.held?16:8;
+  ctx.fillStyle=P.depleted?'#78909c':'#4fc3f7';
+  ctx.beginPath();ctx.arc(0,0,P.r,0,6.28);ctx.fill();
+  // 朝向指示
+  ctx.shadowBlur=0;ctx.strokeStyle='#fff';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(Math.cos(pa)*P.r*.5,Math.sin(pa)*P.r*.5);
+  ctx.lineTo(Math.cos(pa)*(P.r+8),Math.sin(pa)*(P.r+8));ctx.stroke();
+  ctx.restore();
+
+  // 抓取连线
+  if(P.held){ctx.strokeStyle='rgba(79,195,247,.3)';ctx.lineWidth=2;ctx.setLineDash([4,4]);
+    ctx.beginPath();ctx.moveTo(P.x,P.y);ctx.lineTo(P.held.x,P.held.y);ctx.stroke();ctx.setLineDash([])}
+
+  // 粒子
+  parts.forEach(p=>{ctx.globalAlpha=p.life;ctx.fillStyle=p.col;
+    ctx.save();ctx.translate(p.x,p.y);
+    ctx.fillRect(-p.sz/2,-p.sz/2,p.sz,p.sz);ctx.restore()});
+  ctx.globalAlpha=1;
+
+  ctx.restore();
+}
+
+function loop(){update();draw();requestAnimationFrame(loop)}
+P.x=W/2;P.y=H/2;loop();
+</script>
+</body>
+</html>
