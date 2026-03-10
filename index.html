@@ -16,8 +16,14 @@
     <div id="bar" style="width:100%;height:100%;background:#4fc3f7;border-radius:3px"></div>
   </div>
   <div id="kills" style="color:#f06292;margin-top:6px"></div>
+  <div id="chargeWrap" style="margin-top:5px;opacity:0;transition:opacity .15s">
+    <div style="font-size:11px;color:#f9a825;letter-spacing:1px">蓄 力</div>
+    <div style="width:160px;height:5px;background:#1a1a2e;border-radius:3px;margin:3px auto">
+      <div id="chgbar" style="width:0%;height:100%;background:#f9a825;border-radius:3px"></div>
+    </div>
+  </div>
 </div>
-<div id="hint">WASD移动 · 右键抓取 · 左键投掷</div>
+<div id="hint">WASD移动 · 右键抓取 · 左键蓄力松开投掷</div>
 <canvas id="c"></canvas>
 <script>
 const c=document.getElementById('c'),ctx=c.getContext('2d');
@@ -27,6 +33,7 @@ const lerp=(a,b,t)=>a+(b-a)*t, dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y), rand=(a,
 
 // 状态
 let shake=0, hitstop=0, kills=0, spawnT=0, grabCD=0;
+let chargeVal=0, chargeMax=100, isCharging=false;
 const keys={}, mouse={x:0,y:0};
 let rmbDown=false,lmbDown=false,lastR=false,lastL=false;
 onkeydown=e=>keys[e.key.toLowerCase()]=true;
@@ -134,13 +141,30 @@ function update(){
   }
   lastR=rmbDown;
 
-  // 投掷
-  if(lmbDown&&!lastL&&P.held){
-    const o=P.held;o.held=false;P.held=null;o.thrown=true;o.tt=60;
-    const t=findTarget();const tx=t?t.x:mouse.x,ty=t?t.y:mouse.y;
-    const a=Math.atan2(ty-o.y,tx-o.x);
-    o.vx=Math.cos(a)*26;o.vy=Math.sin(a)*26;
-    boom(o.x,o.y,'#f06292',5,4,3);snd(300,.12,'sawtooth',.1);
+  // 蓄力 & 投掷
+  if(P.held){
+    if(lmbDown){
+      isCharging=true;
+      const prev=chargeVal;
+      chargeVal=Math.min(chargeMax,chargeVal+1.5);
+      // 蓄力里程碑音效
+      [[25,320],[50,440],[75,580],[100,740]].forEach(([t,f])=>{if(prev<t&&chargeVal>=t)snd(f,.06,'sine',.05+(t/100)*.04)});
+    }
+    if(!lmbDown&&lastL){
+      const o=P.held;o.held=false;P.held=null;o.thrown=true;o.tt=60;
+      const t=findTarget();const tx=t?t.x:mouse.x,ty=t?t.y:mouse.y;
+      const a=Math.atan2(ty-o.y,tx-o.x);
+      const ratio=chargeVal/chargeMax;
+      const spd=26+ratio*18;
+      o.vx=Math.cos(a)*spd;o.vy=Math.sin(a)*spd;
+      o.dmg=~~(o.sz*1.5*(1+ratio*2.5));
+      boom(o.x,o.y,'#f06292',~~(5+ratio*15),~~(4+ratio*6),~~(3+ratio*5));
+      if(ratio>.6)boom(o.x,o.y,'#fff',~~(ratio*8),~~(ratio*8),4);
+      snd(200+ratio*400,.15,'sawtooth',.1+ratio*.12);
+      chargeVal=0;isCharging=false;
+    }
+  } else {
+    if(chargeVal>0){chargeVal=0;isCharging=false;}
   }
   lastL=lmbDown;
 
@@ -167,7 +191,7 @@ function update(){
       boom(o.x,o.y,'#fff',10,8,5);boom(o.x,o.y,o.col,6,5,4);
       snd(120,.25,'square',.18);snd(80,.3,'sawtooth',.12);
       o.thrown=false;o.dead=true;o.vx=0;o.vy=0;
-      setTimeout(()=>{o.x=rand(60,W-60);o.y=rand(60,H-60);o.dead=false},2000);
+      setTimeout(()=>{o.x=rand(60,W-60);o.y=rand(60,H-60);o.dead=false;o.dmg=~~(o.sz*1.5)},2000);
     }});
   });
 
@@ -198,6 +222,14 @@ function update(){
   bar.style.width=P.energy+'%';
   bar.style.background=P.depleted?'#f44336':'#4fc3f7';
   document.getElementById('kills').textContent=kills?'击杀 '+kills:'';
+  const cw=document.getElementById('chargeWrap'),cb=document.getElementById('chgbar');
+  if(isCharging||chargeVal>0){
+    cw.style.opacity='1';
+    const ratio=chargeVal/chargeMax;
+    cb.style.width=ratio*100+'%';
+    const isMax=chargeVal>=chargeMax;
+    cb.style.background=isMax?(Date.now()%300<150?'#fff':'#ef5350'):`hsl(${45-ratio*45},100%,62%)`;
+  }else{cw.style.opacity='0';}
 }
 
 function draw(){
@@ -215,7 +247,7 @@ function draw(){
     if(o.glow>.01){ctx.shadowColor='#4fc3f7';ctx.shadowBlur=15*o.glow;
       ctx.strokeStyle=`rgba(79,195,247,${o.glow*.7})`;ctx.lineWidth=2;
       ctx.strokeRect(-o.sz/2-2,-o.sz/2-2,o.sz+4,o.sz+4)}
-    if(o.held){ctx.shadowColor='#4fc3f7';ctx.shadowBlur=18}
+    if(o.held){const ratio=chargeVal/chargeMax;const hue=200-ratio*200;ctx.shadowColor=`hsl(${hue},90%,68%)`;ctx.shadowBlur=18+ratio*24;}
     if(o.thrown){ctx.shadowColor='#f06292';ctx.shadowBlur=14}
     ctx.fillStyle=o.col;ctx.fillRect(-o.sz/2,-o.sz/2,o.sz,o.sz);ctx.restore()});
 
@@ -243,6 +275,17 @@ function draw(){
   ctx.beginPath();ctx.moveTo(Math.cos(pa)*P.r*.5,Math.sin(pa)*P.r*.5);
   ctx.lineTo(Math.cos(pa)*(P.r+8),Math.sin(pa)*(P.r+8));ctx.stroke();
   ctx.restore();
+
+  // 蓄力弧环
+  if(isCharging&&chargeVal>0){
+    const ratio=chargeVal/chargeMax;const isMax=chargeVal>=chargeMax;
+    const hue=45-ratio*45;const t=Date.now();
+    ctx.save();ctx.translate(P.x,P.y);
+    ctx.beginPath();ctx.arc(0,0,P.r+9+(isMax?Math.sin(t*.016)*4:0),-Math.PI/2,-Math.PI/2+ratio*Math.PI*2);
+    ctx.strokeStyle=isMax?`rgba(255,${~~(80+Math.sin(t*.012)*60)},60,${.7+Math.sin(t*.01)*.3})`:`hsl(${hue},100%,65%)`;
+    ctx.lineWidth=3;ctx.shadowColor=ctx.strokeStyle;ctx.shadowBlur=14;ctx.stroke();
+    ctx.restore();
+  }
 
   // 抓取连线
   if(P.held){ctx.strokeStyle='rgba(79,195,247,.3)';ctx.lineWidth=2;ctx.setLineDash([4,4]);
